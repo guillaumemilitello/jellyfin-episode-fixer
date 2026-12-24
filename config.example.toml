@@ -1,0 +1,31 @@
+# Copy this file to config.toml and adjust the values for your environment.
+# config.toml is gitignored and must not be committed.
+# Precedence: CLI flags > environment variables > config.toml
+
+[paths]
+local_media_root = "media"
+remote_root = "/path/to/TVShows"
+# Optional: auto-detected from existing .nfo <art><poster> when available.
+container_root = "/videos/TVShows"
+
+[nas]
+host = "192.0.2.10"          # NAS IP address or hostname (e.g. nas.local)
+user = "your-ssh-user"
+transport = "scp-legacy"     # Synology-compatible legacy SCP (-O)
+
+[jellyfin]
+# Optional: used only when refreshing the updated episode in Jellyfin.
+url = "http://192.0.2.10:8096"
+user = "admin"
+
+[matching]
+min_score = 0.80
+min_margin = 0.12
+# Optional extra release-group tags to strip from video filenames during matching.
+extra_release_tags = []      # e.g. ["mygroup"]
+
+[shows."Paw Patrol"]
+source = "fandom"
+wiki_base_url = "https://pawpatrol.fandom.com"
+two_part_policy = "a-part-only"
+segment_separators = [" - ", ".-."]

@@ -1,0 +1,33 @@
+# Local config and secrets
+config.toml
+config.local.*
+.env
+.env.*
+!.env.example
+!config.example.toml
+
+# Downloaded media and local backups
+media/
+downloads/
+backups/
+*.webp
+*.jpg
+*.jpeg
+*.png
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
