@@ -10,6 +10,7 @@ config.local.*
 media/
 downloads/
 backups/
+*.snapshot.json
 *.webp
 *.jpg
 *.jpeg

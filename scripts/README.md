@@ -1,131 +1,107 @@
-# Jellyfin / Synology NAS Episode Thumbnail & Metadata Fixer
+# Jellyfin Episode Fixer — CLI Reference
 
-[sync_jellyfin_thumbnails.py](./sync_jellyfin_thumbnails.py) is a zero-dependency Python 3.11+ CLI tool that inspects, validates, and fixes **one TV episode at a time** on a Synology NAS backing Jellyfin.
+[sync_jellyfin_thumbnails.py](./sync_jellyfin_thumbnails.py) is a thin, backward-compatible wrapper around the zero-dependency Python 3.11+ package in [src/jellyfin_episode_fixer/](../src/jellyfin_episode_fixer/) (also installable as `jellyfin-episode-fixer` via [pyproject.toml](../pyproject.toml)).
 
 ---
 
-## 1. How It Works & Path Mapping
+## 1. Modes
 
-The script maps a local episode image inside `media/<Show>/Season <N>/` to its matching video and `.nfo` file on the Synology NAS, updates them safely, and optionally refreshes that single episode in Jellyfin:
+| Mode | Example | Behavior |
+| :--- | :--- | :--- |
+| **Single-episode** *(default)* | `... --image "<path>" --auto-fix-nfo` | Inspect, dry-run, or fix **one** episode by `--image` and/or `--episode`. |
+| **`plan` / `audit`** | `... plan --show "Paw Patrol" --season 10` | Read-only single-pass scan: validates every local image, matches against the season, reports ambiguous/unmatched/invalid/missing episodes and `.nfo` mismatches. |
+| **`apply`** | `... apply --show "Paw Patrol" --season 10 --auto-fix-nfo` | Single-pass season load with an automatic in-memory pre-edit `.nfo` snapshot; applies matched episodes one at a time (prompts `[y/n/a/q]` unless `--yes`). |
+
+---
+
+## 2. How It Works & Path Mapping
 
 | Layer | Path Pattern | Example |
 | :--- | :--- | :--- |
-| **Local image (`--image`)** | `<local_media_root>/<Show>/Season <N>/<image>` | `media/Paw Patrol/Season 10/20A_Pups_vs_the_Hum-Flectors__28HQ_29.webp` |
-| **NAS host folder (`--remote-root`)** | `<remote_root>/<Show>/Season <N>` | `/path/to/TVShows/Paw Patrol/Season 10` |
-| **NAS thumbnail file** | `<remote_dir>/<video_stem>-thumb.<ext>` | `.../Paw.Patrol.S10E36E37...-GROUP-thumb.webp` |
-| **NAS metadata file** | `<remote_dir>/<video_stem>.nfo` | `.../Paw.Patrol.S10E36E37...-GROUP.nfo` |
-| **Jellyfin container path (`--container-root`)** | `/videos/TVShows/<Show>/Season <N>/...` | Stored in `.nfo` `<art><poster>` (auto-detected from existing `.nfo`s when present) |
+| **Local folder** | `<local_media_root>/<Show>/Season <N>/` (or `Specials/`) | `media/Paw Patrol/Season 10/` |
+| **Target host folder** (`--remote-root`) | `<remote_root>/<Show>/Season <N>` | `/path/to/TVShows/Paw Patrol/Season 10` |
+| **Thumbnail file** | `<target_dir>/<video_stem>-thumb.<ext>` | `.../Paw.Patrol.S10E36E37...-GROUP-thumb.webp` |
+| **Metadata file** | `<target_dir>/<video_stem>.nfo` | `.../Paw.Patrol.S10E36E37...-GROUP.nfo` |
+| **Local `.nfo` backup** | `<backup_dir>/<Show>/<SeasonFolder>/<stem>.<utc>.nfo` | `backups/Paw Patrol/Season 10/...nfo` (gitignored) |
+| **Jellyfin container path** (`--container-root`) | `/videos/TVShows/<Show>/Season <N>/...` | Stored in `.nfo` `<art><poster>` (auto-detected from existing `.nfo`s when present) |
 
-### Synology & Jellyfin Specifics Handled Automatically
-- **Legacy SCP (`scp -O`):** Uses `-O` so file transfers succeed on Synology DSM when the SFTP subsystem is disabled.
-- **Preserves Synology ACLs (`+`):** Jellyfin `.nfo` files on the NAS carry Synology ACL permissions (`-rwxrwxrwx+`). Instead of unlinking and replacing `.nfo` files via `mv /tmp/...` (which clobbers ACLs with `0600`), the script overwrites `.nfo` content **in-place** (`cat /tmp/... > target.nfo`) and sets `chmod 644` on uploaded thumbnails.
-- **Native `.webp` / `.jpg` / `.png` support:** Jellyfin stores uploaded `.webp` thumbnails verbatim as `<video_stem>-thumb.webp`. When uploading a new thumbnail, the script deletes stale `-thumb.<other_ext>` files (such as an older scraper `-thumb.jpg`) for **that single episode only** and updates `<art><poster>` inside the `.nfo`.
+### Storage Backends (`--transport` / `[nas].transport`)
+- **`scp-legacy`** *(default)*: Synology DSM legacy SCP (`scp -O`), preserves Synology `+` ACLs via in-place `cat >` overwrites on `.nfo` files and (by default) existing `-thumb.<same_ext>` thumbnails.
+- **`scp`**: Standard SCP/SFTP (Linux, TrueNAS, Unraid, Docker hosts).
+- **`local`**: Direct local or mounted SMB/NFS filesystem I/O (no SSH/SCP needed).
 
----
+### Five Episode-Level Safety Gates
+1. **Show & Season Cross-Check:** Infers `<Show>` and `Season <N>` (including `Season 01` and `Specials` → `0`) and verifies against `<showtitle>` / `<season>` in the `.nfo`.
+2. **Ground-Truth Filename Priority:** Prefers video filename stems over potentially scrambled `.nfo` `<title>` tags, with Unicode NFKD accent folding and configurable release-tag stripping.
+3. **Confidence & Runner-Up Margin:** Requires score `>= 0.80` (`--min-score`) and a `>= 0.12` lead (`--min-margin`) over the 2nd-best episode.
+4. **NFO vs. Video Filename Consistency:** Blocks thumbnail upload if `.nfo` `<title>` disagrees with the video filename unless fixed (`--auto-fix-nfo` / `--set-title`) or overridden (`--allow-nfo-mismatch`).
+5. **Exact Series & Single-Episode Jellyfin Refresh:** Uses exact case-insensitive Series matching and refreshes only the target episode ID (`Recursive=false`).
 
-## 2. Five Episode-Level Safety Gates
-
-Because the script operates on **one episode per run**, every invocation passes five checks before modifying any file:
-
-1. **Show & Season Cross-Check:** Infers `<Show>` and `Season <N>` from `--image`'s parent directories and verifies they match `<showtitle>` and `<season>` inside the remote `.nfo`.
-2. **Ground-Truth Filename Priority:** When `.mkv` filenames include episode titles (e.g. `Paw.Patrol.S10E03E04.Pups.Save.a.High-Flying.Hen...mkv`), matching compares against the `.mkv` filename stem rather than `.nfo` `<title>` so scrambled Jellyfin metadata on another episode cannot hijack matching. For generic filenames (`Show.S01E03.1080p.mkv`), it falls back to `.nfo` `<title>`.
-3. **Confidence & Runner-Up Margin:** Requires a match score `>= 0.80` (`--min-score`) and at least a `0.12` lead (`--min-margin`) over the second-best episode in the season (otherwise aborts and asks for `--episode`).
-4. **NFO vs. Video Filename Consistency:** Blocks thumbnail upload if the episode's existing `.nfo` `<title>` disagrees with its `.mkv` filename unless you also fix the `.nfo` (`--auto-fix-nfo` or `--set-title`) or pass `--allow-nfo-mismatch`.
-5. **Exact Series & Single-Episode Jellyfin Refresh:** Requires an exact case-insensitive Series name match (preventing collisions like `Bluey` vs. `Bluey Minisodes`), matches the episode by container `Path` / `(Season, Episode)`, and refreshes **only that episode ID** (`Recursive=false`).
-
----
-
-## 3. Prerequisites & Configuration
-
-- **Python 3.11+** (or `uv`, via `uv run --no-project scripts/sync_jellyfin_thumbnails.py ...`) — uses only the Python standard library (`tomllib` for config).
-- **OpenSSH** (`ssh` and `scp` in `PATH`).
-- **Configuration file:** Copy [config.example.toml](../config.example.toml) to `config.toml` (gitignored) and set your NAS host, user, paths, and optional Jellyfin / matching settings.
-- **Precedence:** `CLI flags` > `Environment variables` > `config.toml`.
-- **Credentials:** Set environment variables for non-interactive runs, or omit them to be prompted securely:
-  ```powershell
-  $env:NAS_PASSWORD = "your_ssh_password"
-  $env:JELLYFIN_PASSWORD = "your_jellyfin_password"
-  ```
+### Image, XML & Backup Safety
+- **Image validation:** Checks PNG/JPEG/WebP magic bytes and header dimensions (rejects empty files, disguised HTML 403 error pages, and undersized images).
+- **UTF-8 everywhere:** SSH and SCP subprocesses decode UTF-8 explicitly (avoids Windows `cp1252` failures).
+- **Comment & BOM preservation:** Parses `.nfo` XML with comments intact and preserves original UTF-8 BOM presence.
+- **Timestamped `.nfo` backups:** Saves originals under `backups/` before every overwrite (disable with `--no-backup`).
+- **Snapshot-safe `--auto-fix-nfo`:** Use `--save-nfo-snapshot` / `--nfo-snapshot` for single-episode loops across scrambled seasons; `apply` mode snapshots automatically in memory.
 
 ---
 
-## 4. CLI Reference
+## 3. Authentication & Precedence
+
+Precedence: **`CLI flags` > `Environment variables` > `config.toml` > defaults**.
+
+- **SSH (`scp-legacy` / `scp`):**
+  - `auth = "auto"` *(default)*: tries SSH key / `ssh-agent` (`BatchMode=yes`) first without creating temp askpass files, and falls back to password prompt only if key auth is denied.
+  - `auth = "key"`: key/agent only (never prompts for password).
+  - `auth = "password"`: uses `--password` / `NAS_PASSWORD` / interactive prompt.
+- **Jellyfin API refresh:**
+  - Prefer `JELLYFIN_API_KEY` (env var only — never read from `config.toml`).
+  - Falls back to `--jellyfin-user` + `JELLYFIN_PASSWORD` / prompt if no API key is set.
+
+---
+
+## 4. CLI Flags
 
 | Flag | Env Var / Config Key | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--config <path>` | *(auto `./config.toml`)* | *(auto)* | Path to TOML config file. |
-| `--image <path>` | *(none)* | *(none)* | Local episode image file inside `<Show>/Season <N>/`. |
-| `--episode <sel>` | *(none)* | *(auto)* | Explicit episode selector (`36`, `E36`, `S10E36E37`, or filename substring). |
-| `--show <name>` | *(from `--image`)* | *(none)* | Show folder name (required when `--image` is not passed). |
-| `--season <int>` | *(from `--image`)* | *(none)* | Season number (required when `--image` is not passed). |
-| `--inspect` | *(none)* | `false` | Read-only: print matched video, current `-thumb.*`, full NFO `Title`, `Original title`, `Overview`, `<poster>`, and NFO consistency status. |
-| `--dry-run` | *(none)* | `false` | Validate and preview all planned file/NFO changes without modifying the NAS. |
-| `--auto-fix-nfo` | *(none)* | `false` | Reconstruct `Title`, `Original title`, and `Overview` (`<plot>`) for this episode from the season's existing `.nfo` segment pool when Jellyfin scraped episodes out of order. |
-| `--set-title <str>` | *(none)* | *(none)* | Explicitly set `<title>` (and `<originaltitle>` unless `--set-original-title` is also given). |
-| `--set-original-title <str>` | *(none)* | *(none)* | Explicitly set `<originaltitle>` independently (useful for bilingual/French shows). |
-| `--set-plot <str>` | *(none)* | *(none)* | Explicitly set `<plot>` (`Overview`) in the `.nfo`. |
-| `--allow-nfo-mismatch` | *(none)* | `false` | Allow thumbnail upload even if `.nfo` `<title>` disagrees with the video filename. |
-| `--host <host>` | `NAS_HOST` / `[nas].host` | *(required)* | Synology NAS IP or hostname. |
-| `--user <user>` | `NAS_USER` / `[nas].user` | *(required)* | Synology SSH username. |
-| `--password <pw>` | `NAS_PASSWORD` | *(prompt)* | Synology SSH password (prompts if unset). |
-| `--remote-root <dir>` | `REMOTE_ROOT` / `[paths].remote_root` | *(required)* | NAS host root directory for TV shows (unless `--remote-dir` is given). |
-| `--container-root <dir>` | `CONTAINER_ROOT` / `[paths].container_root` | `/videos/TVShows` | Jellyfin container root path written into `.nfo` `<art><poster>` (auto-detected from existing `.nfo`s when available). |
-| `--remote-dir <dir>` | *(none)* | *(auto)* | Explicit remote season folder (still validated against `<Show>/Season <N>`). |
-| `--min-score <float>` | `[matching].min_score` | `0.80` | Minimum title similarity score `[0.0–1.0]`. |
-| `--min-margin <float>` | `[matching].min_margin` | `0.12` | Minimum score lead over the 2nd-best episode when `--episode` is omitted. |
-| `--jellyfin-url <url>` | `JELLYFIN_URL` / `[jellyfin].url` | *(none)* | Jellyfin base URL (e.g. `http://192.0.2.10:8096`) to refresh the updated episode. |
-| `--jellyfin-user <user>` | `JELLYFIN_USER` / `[jellyfin].user` | *(none)* | Jellyfin username for single-episode API refresh. |
-| `--jellyfin-password <pw>` | `JELLYFIN_PASSWORD` | *(prompt)* | Jellyfin password (prompts if unset). |
+| `--image <path>` | *(none)* | *(none)* | Local episode image file (single-episode mode). |
+| `--local-dir <dir>` | *(none)* | *(auto)* | Local season folder for `plan`/`audit`/`apply`. |
+| `--local-media-root <dir>` | `LOCAL_MEDIA_ROOT` / `[paths].local_media_root` | `media` | Root folder for local `<Show>/Season <N>/` directories. |
+| `--episode <sel>` | *(none)* | *(auto)* | Explicit episode selector (`36`, `E36`, `S10E36E37`, or substring). |
+| `--show <name>` | *(from path)* | *(none)* | Show name if not inferred from path. |
+| `--season <int>` | *(from path)* | *(none)* | Season number (`0` for `Specials`). |
+| `--inspect` | *(none)* | `false` | Read-only single-episode summary. |
+| `--dry-run` | *(none)* | `false` | Preview changes without modifying files. |
+| `--yes` | *(none)* | `false` | Auto-confirm safe matched episodes in `apply` mode. |
+| `--auto-fix-nfo` | *(none)* | `false` | Reconstruct mismatched metadata from season `.nfo` pool or snapshot. |
+| `--save-nfo-snapshot <path>` | *(none)* | *(none)* | Save loaded season `.nfo` metadata pool as JSON. |
+| `--nfo-snapshot <path>` | *(none)* | *(none)* | Use saved JSON snapshot for `--auto-fix-nfo`. |
+| `--set-title <str>` | *(none)* | *(none)* | Set `<title>` (and `<originaltitle>` unless overridden). |
+| `--set-original-title <str>` | *(none)* | *(none)* | Set `<originaltitle>` independently. |
+| `--set-plot <str>` | *(none)* | *(none)* | Set `<plot>` (`Overview`). |
+| `--allow-nfo-mismatch` | *(none)* | `false` | Allow thumbnail upload despite `.nfo` title mismatch. |
+| `--backup-dir <dir>` | `BACKUP_DIR` / `[paths].backup_dir` | `backups` | Local directory for pre-write `.nfo` backups. |
+| `--no-backup` | *(none)* | `false` | Disable local `.nfo` backups. |
+| `--transport <mode>` | `NAS_TRANSPORT` / `[nas].transport` | `scp-legacy` | `scp-legacy`, `scp`, or `local`. |
+| `--host <host>` | `NAS_HOST` / `[nas].host` | *(required for SSH)* | NAS IP or hostname. |
+| `--user <user>` | `NAS_USER` / `[nas].user` | *(required for SSH)* | SSH username. |
+| `--ssh-key <path>` | `NAS_SSH_KEY` / `[nas].ssh_key` | *(none)* | Path to SSH private key. |
+| `--auth-mode <mode>` | `NAS_AUTH_MODE` / `[nas].auth` | `auto` | `auto`, `key`, or `password`. |
+| `--password <pw>` | `NAS_PASSWORD` | *(prompt)* | SSH password. |
+| `--remote-root <dir>` | `REMOTE_ROOT` / `[paths].remote_root` | *(required)* | Target TVShows root directory. |
+| `--container-root <dir>` | `CONTAINER_ROOT` / `[paths].container_root` | `/videos/TVShows` | Jellyfin container root for `<art><poster>`. |
+| `--remote-dir <dir>` | *(none)* | *(auto)* | Explicit season folder (validated against `<Show>/<SeasonFolder>`). |
+| `--min-score <float>` | `[matching].min_score` | `0.80` | Minimum title match score `[0.0–1.0]`. |
+| `--min-margin <float>` | `[matching].min_margin` | `0.12` | Minimum lead over 2nd-best episode. |
+| `--min-width <int>` | `[matching].min_image_width` | `160` | Minimum image width in pixels (`0` disables). |
+| `--min-height <int>` | `[matching].min_image_height` | `90` | Minimum image height in pixels (`0` disables). |
+| `--jellyfin-url <url>` | `JELLYFIN_URL` / `[jellyfin].url` | *(none)* | Jellyfin base URL for single-episode refresh. |
+| `--jellyfin-api-key <key>` | `JELLYFIN_API_KEY` | *(none)* | Scoped Jellyfin API key (preferred). |
+| `--jellyfin-user <user>` | `JELLYFIN_USER` / `[jellyfin].user` | *(none)* | Jellyfin username (password fallback). |
+| `--jellyfin-password <pw>` | `JELLYFIN_PASSWORD` | *(prompt)* | Jellyfin password. |
 
-Additional TOML-only matching options in `config.toml`:
-- `[matching].extra_release_tags` — list of extra release-group tags to strip from video filenames during title matching (e.g. `["mygroup"]`).
-- `[shows."<Show>"].segment_separators` — optional list of segment delimiters for multi-segment episodes (default: `[" - ", ".-."]`).
-
----
-
-## 5. Common Workflows
-
-*(Assumes `config.toml` is configured locally.)*
-
-### A. Inspect a Single Episode's Metadata (Read-Only)
-```powershell
-uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-  --show "Paw Patrol" --season 10 --episode 36 --inspect
-```
-
-### B. Preview & Upload One Episode Thumbnail
-```powershell
-# 1. Dry-run preview
-uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-  --image "media/Paw Patrol/Season 10/20A_Pups_vs_the_Hum-Flectors__28HQ_29.webp" `
-  --dry-run
-
-# 2. Live upload + single-episode Jellyfin refresh
-uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-  --image "media/Paw Patrol/Season 10/20A_Pups_vs_the_Hum-Flectors__28HQ_29.webp"
-```
-
-### C. Fix Mismatched NFO Metadata (`Title`, `Original title`, `Overview`)
-```powershell
-# Auto-fix from the season's NFO segment pool (when episodes were scraped in the wrong order):
-uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-  --show "Paw Patrol" --season 10 --episode 36 --auto-fix-nfo
-
-# Or set explicit metadata values on one episode:
-uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-  --show "Paw Patrol" --season 10 --episode 36 `
-  --set-title "Pups vs. the Hum-Flectors / Pups Save a Capybara" `
-  --set-original-title "Pups vs. the Hum-Flectors / Pups Save a Capybara" `
-  --set-plot "First segment plot... / Second segment plot..."
-```
-
-### D. Loop Over a Local Season Folder One Episode at a Time
-Each image still runs as an isolated single-episode transaction with all five safety checks:
-```powershell
-Get-ChildItem "media/Paw Patrol/Season 10/*.webp" | ForEach-Object {
-  uv run --no-project scripts/sync_jellyfin_thumbnails.py `
-    --image $_.FullName `
-    --auto-fix-nfo
-}
-```
-> **Note on `--auto-fix-nfo` in scrambled seasons:** Because `--auto-fix-nfo` reads the segment pool live from the NAS `.nfo` files on each run, fixing an earlier episode in-place overwrites its old `.nfo` and can remove a displaced segment needed by a later episode in the loop. Always run `--dry-run` first to preview (and save) the reconstructed `<title>` / `<plot>`, and pass `--set-title` / `--set-original-title` / `--set-plot` for any episode whose displaced segment was already overwritten.
+TOML-only matching & show profile keys in `config.toml`:
+- `[nas].preserve_thumb_acl` — overwrite existing `-thumb.<same_ext>` files in-place (defaults to `true` for `scp-legacy`).
+- `[matching].extra_release_tags` — global list of extra release-group tags to strip during matching.
+- `[shows."<Show>"]` — per-show `source`, `wiki_base_url`, `language`, `episode_structure` (`"single"` | `"two-part-a-only"`), `segment_separators`, `extra_release_tags`, and `filename_prefix_regex`.

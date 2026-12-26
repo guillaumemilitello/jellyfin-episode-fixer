@@ -7,25 +7,42 @@ local_media_root = "media"
 remote_root = "/path/to/TVShows"
 # Optional: auto-detected from existing .nfo <art><poster> when available.
 container_root = "/videos/TVShows"
+backup_dir = "backups"
 
 [nas]
 host = "192.0.2.10"          # NAS IP address or hostname (e.g. nas.local)
 user = "your-ssh-user"
-transport = "scp-legacy"     # Synology-compatible legacy SCP (-O)
+# Storage backend:
+#   "scp-legacy" -> Synology DSM legacy SCP (-O), ACL-preserving overwrites
+#   "scp"        -> Standard SCP/SFTP (Linux / TrueNAS / Unraid / Docker)
+#   "local"      -> Direct local/SMB/NFS filesystem (no SSH required)
+transport = "scp-legacy"
+# SSH authentication mode: "auto" (try key/agent, fallback to prompt) | "key" | "password"
+auth = "auto"
+# Optional path to SSH private key (or set NAS_SSH_KEY env var)
+# ssh_key = "~/.ssh/id_ed25519"
+# Overwrite existing -thumb.<same_ext> files in-place to preserve Synology ACLs
+preserve_thumb_acl = true
 
 [jellyfin]
 # Optional: used only when refreshing the updated episode in Jellyfin.
 url = "http://192.0.2.10:8096"
+# Prefer setting JELLYFIN_API_KEY in your environment instead of username/password.
 user = "admin"
 
 [matching]
 min_score = 0.80
 min_margin = 0.12
+min_image_width = 160        # Set 0 to disable
+min_image_height = 90        # Set 0 to disable
 # Optional extra release-group tags to strip from video filenames during matching.
 extra_release_tags = []      # e.g. ["mygroup"]
 
 [shows."Paw Patrol"]
 source = "fandom"
 wiki_base_url = "https://pawpatrol.fandom.com"
-two_part_policy = "a-part-only"
+language = "English"
+episode_structure = "two-part-a-only"   # "single" | "two-part-a-only"
 segment_separators = [" - ", ".-."]
+extra_release_tags = []
+filename_prefix_regex = "^\\d+[A-Za-z]?_"
